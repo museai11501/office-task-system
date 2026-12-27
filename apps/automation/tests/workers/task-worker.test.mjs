@@ -265,13 +265,11 @@ test("graceful shutdown tracks in-flight tasks and drains before callback", asyn
     releaseTask = resolve;
   });
 
-  const tracked = shutdown.trackTask(
-    (async () => {
-      events.push("started");
-      await inFlight;
-      events.push("finished");
-    })()
-  );
+  const tracked = shutdown.trackTask(async () => {
+    events.push("started");
+    await inFlight;
+    events.push("finished");
+  });
 
   const shutdownPromise = shutdown.shutdown();
   assert.equal(shutdown.isDraining(), true);
