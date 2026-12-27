@@ -2,3 +2,9 @@
 dist/
 *.tsbuildinfo
 data/
+
+# Build artifacts & workspace dependencies
+**/dist/
+**/node_modules/
+apps/automation/node_modules/
+packages/contracts/dist/
