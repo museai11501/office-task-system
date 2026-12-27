@@ -1,4 +1,4 @@
-name: CI
+﻿name: CI
 
 on:
   push:
@@ -19,5 +19,5 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @office-task/automation build
+      - run: pnpm --filter @office-task/automation... build
       - run: node --test apps/automation/tests/workers/task-worker.test.mjs
