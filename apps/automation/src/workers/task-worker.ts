@@ -40,6 +40,7 @@ export interface WorkerOptions {
   staleProcessingMs?: number;
   lockTimeoutMs?: number;
   staleLockMs?: number;
+  metrics?: WorkerObservabilityMetrics;
   now?: () => Date;
   executor?: (task: TaskRecord) => Promise<void>;
 }
@@ -77,11 +78,13 @@ function withFileLock<T>(
   tasksPath: string,
   lockTimeoutMs: number,
   staleLockMs: number,
-  fn: () => T
+  fn: () => T,
+  metrics?: WorkerObservabilityMetrics
 ): T {
   fs.mkdirSync(path.dirname(tasksPath), { recursive: true });
   const lockPath = `${tasksPath}.lock`;
-  const deadline = Date.now() + lockTimeoutMs;
+  const waitStartMs = Date.now();
+  const deadline = waitStartMs + lockTimeoutMs;
   let fd: number | null = null;
 
   while (fd === null) {
@@ -95,6 +98,7 @@ function withFileLock<T>(
         const stat = fs.statSync(lockPath);
         if (Date.now() - stat.mtimeMs >= staleLockMs) {
           fs.unlinkSync(lockPath);
+          if (metrics) metrics.staleLockReclaims += 1;
           continue;
         }
       } catch {
@@ -108,6 +112,7 @@ function withFileLock<T>(
     }
   }
 
+  if (metrics) metrics.lockWaitMsTotal += Math.max(0, Date.now() - waitStartMs);
   try {
     return fn();
   } finally {
@@ -159,6 +164,7 @@ export async function runOnce(options: WorkerOptions = {}): Promise<{
   const staleProcessingMs = options.staleProcessingMs ?? 5 * 60 * 1000;
   const lockTimeoutMs = options.lockTimeoutMs ?? 5000;
   const staleLockMs = options.staleLockMs ?? 30 * 1000;
+  const metrics = options.metrics;
   const now = options.now ?? (() => new Date());
   const executor = options.executor ?? defaultExecutor;
 
@@ -217,7 +223,7 @@ export async function runOnce(options: WorkerOptions = {}): Promise<{
       idemKey,
       recoveredStale,
     };
-  });
+  }, metrics);
 
   if (claimed.kind === "idle") {
     return { processedTaskId: null, outcome: "idle", recoveredStale: claimed.recoveredStale };
@@ -248,7 +254,7 @@ export async function runOnce(options: WorkerOptions = {}): Promise<{
       if (idemKey) latestSet.add(idemKey);
       latest.processedKeys = Array.from(latestSet);
       writeTasksAtomic(tasksPath, latest);
-    });
+    }, metrics);
     return { processedTaskId: candidate.id, outcome: "completed", recoveredStale };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -289,8 +295,12 @@ export async function runOnce(options: WorkerOptions = {}): Promise<{
 
       latest.processedKeys = Array.from(latestSet);
       writeTasksAtomic(tasksPath, latest);
-      return nextOutcome;
-    });
+    }, metrics);
+    if (metrics) {
+      if (recoveredStale > 0) metrics.staleProcessingRecovered += recoveredStale;
+      if (outcome === "retrying") metrics.retriesScheduled += 1;
+      if (outcome === "dlq") metrics.dlqPushed += 1;
+    }
     return { processedTaskId: candidate.id, outcome, recoveredStale };
   }
 }
