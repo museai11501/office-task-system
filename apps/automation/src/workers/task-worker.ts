@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 
 export type TaskStatus = "pending" | "processing" | "completed" | "failed";
 
@@ -36,6 +37,8 @@ export interface WorkerOptions {
   maxAttempts?: number;
   baseBackoffMs?: number;
   staleProcessingMs?: number;
+  lockTimeoutMs?: number;
+  staleLockMs?: number;
   now?: () => Date;
   executor?: (task: TaskRecord) => Promise<void>;
 }
@@ -58,9 +61,65 @@ function readTasks(tasksPath: string): TasksFile {
 
 function writeTasksAtomic(tasksPath: string, data: TasksFile): void {
   fs.mkdirSync(path.dirname(tasksPath), { recursive: true });
-  const tmpPath = `${tasksPath}.tmp.${process.pid}`;
+  const tmpPath = `${tasksPath}.tmp.${process.pid}.${Date.now()}.${randomUUID()}`;
   fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + "\n", "utf8");
   fs.renameSync(tmpPath, tasksPath);
+}
+
+function sleepSync(ms: number): void {
+  const sab = new SharedArrayBuffer(4);
+  const view = new Int32Array(sab);
+  Atomics.wait(view, 0, 0, Math.max(1, ms));
+}
+
+function withFileLock<T>(
+  tasksPath: string,
+  lockTimeoutMs: number,
+  staleLockMs: number,
+  fn: () => T
+): T {
+  fs.mkdirSync(path.dirname(tasksPath), { recursive: true });
+  const lockPath = `${tasksPath}.lock`;
+  const deadline = Date.now() + lockTimeoutMs;
+  let fd: number | null = null;
+
+  while (fd === null) {
+    try {
+      fd = fs.openSync(lockPath, "wx");
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "EEXIST") throw err;
+
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs >= staleLockMs) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // Lock was released concurrently; retry immediately.
+      }
+
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out acquiring task store lock: ${lockPath}`);
+      }
+      sleepSync(15);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } finally {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // Ignore cleanup errors if already removed.
+      }
+    }
+  }
 }
 
 async function defaultExecutor(task: TaskRecord): Promise<void> {
@@ -97,109 +156,140 @@ export async function runOnce(options: WorkerOptions = {}): Promise<{
   const maxAttempts = options.maxAttempts ?? 3;
   const baseBackoffMs = options.baseBackoffMs ?? 5000;
   const staleProcessingMs = options.staleProcessingMs ?? 5 * 60 * 1000;
+  const lockTimeoutMs = options.lockTimeoutMs ?? 5000;
+  const staleLockMs = options.staleLockMs ?? 30 * 1000;
   const now = options.now ?? (() => new Date());
   const executor = options.executor ?? defaultExecutor;
 
-  const nowDate = now();
-  const nowMs = nowDate.getTime();
-  const nowIso = nowDate.toISOString();
+  const claimed = withFileLock(tasksPath, lockTimeoutMs, staleLockMs, () => {
+    const nowDate = now();
+    const nowMs = nowDate.getTime();
+    const nowIso = nowDate.toISOString();
 
-  const store = readTasks(tasksPath);
-  const processedSet = new Set(store.processedKeys ?? []);
-  const recoveredStale = recoverStaleTasks(store, nowMs, staleProcessingMs);
+    const store = readTasks(tasksPath);
+    const processedSet = new Set(store.processedKeys ?? []);
+    const recoveredStale = recoverStaleTasks(store, nowMs, staleProcessingMs);
 
-  const candidate = store.tasks.find((task) => {
-    if (task.status !== "pending") return false;
-    if (!task.nextRetryAt) return true;
-    const retryMs = Date.parse(task.nextRetryAt);
-    return Number.isNaN(retryMs) || retryMs <= nowMs;
-  });
+    const candidate = store.tasks.find((task) => {
+      if (task.status !== "pending") return false;
+      if (!task.nextRetryAt) return true;
+      const retryMs = Date.parse(task.nextRetryAt);
+      return Number.isNaN(retryMs) || retryMs <= nowMs;
+    });
 
-  if (recoveredStale > 0 && !candidate) {
-    store.processedKeys = Array.from(processedSet);
-    writeTasksAtomic(tasksPath, store);
-  }
+    if (!candidate) {
+      if (recoveredStale > 0) {
+        store.processedKeys = Array.from(processedSet);
+        writeTasksAtomic(tasksPath, store);
+      }
+      return {
+        kind: "idle" as const,
+        recoveredStale,
+      };
+    }
 
-  if (!candidate) {
-    return { processedTaskId: null, outcome: "idle", recoveredStale };
-  }
+    const idemKey = getIdempotencyKey(candidate);
+    if (idemKey && processedSet.has(idemKey)) {
+      candidate.status = "completed";
+      delete candidate.processingStartedAt;
+      delete candidate.nextRetryAt;
+      candidate.updatedAt = nowIso;
+      store.processedKeys = Array.from(processedSet);
+      writeTasksAtomic(tasksPath, store);
+      return {
+        kind: "skipped" as const,
+        taskId: candidate.id,
+        recoveredStale,
+      };
+    }
 
-  const idemKey = getIdempotencyKey(candidate);
-  if (idemKey && processedSet.has(idemKey)) {
-    candidate.status = "completed";
-    delete candidate.processingStartedAt;
-    delete candidate.nextRetryAt;
+    candidate.status = "processing";
+    candidate.processingStartedAt = nowIso;
+    candidate.attempts = (candidate.attempts ?? 0) + 1;
     candidate.updatedAt = nowIso;
     store.processedKeys = Array.from(processedSet);
     writeTasksAtomic(tasksPath, store);
+
     return {
-      processedTaskId: candidate.id,
-      outcome: "skipped_idempotent",
+      kind: "claimed" as const,
+      task: { ...candidate },
+      idemKey,
       recoveredStale,
+    };
+  });
+
+  if (claimed.kind === "idle") {
+    return { processedTaskId: null, outcome: "idle", recoveredStale: claimed.recoveredStale };
+  }
+  if (claimed.kind === "skipped") {
+    return {
+      processedTaskId: claimed.taskId,
+      outcome: "skipped_idempotent",
+      recoveredStale: claimed.recoveredStale,
     };
   }
 
-  candidate.status = "processing";
-  candidate.processingStartedAt = nowIso;
-  candidate.attempts = (candidate.attempts ?? 0) + 1;
-  candidate.updatedAt = nowIso;
-  store.processedKeys = Array.from(processedSet);
-  writeTasksAtomic(tasksPath, store);
+  const { task: candidate, idemKey, recoveredStale } = claimed;
 
   try {
     await executor(candidate);
-    const latest = readTasks(tasksPath);
-    const latestSet = new Set(latest.processedKeys ?? []);
-    const item = latest.tasks.find((t) => t.id === candidate.id);
-    if (item) {
-      item.status = "completed";
-      delete item.processingStartedAt;
-      delete item.nextRetryAt;
-      delete item.lastError;
-      item.updatedAt = now().toISOString();
-    }
-    if (idemKey) latestSet.add(idemKey);
-    latest.processedKeys = Array.from(latestSet);
-    writeTasksAtomic(tasksPath, latest);
+    withFileLock(tasksPath, lockTimeoutMs, staleLockMs, () => {
+      const latest = readTasks(tasksPath);
+      const latestSet = new Set(latest.processedKeys ?? []);
+      const item = latest.tasks.find((t) => t.id === candidate.id);
+      if (item) {
+        item.status = "completed";
+        delete item.processingStartedAt;
+        delete item.nextRetryAt;
+        delete item.lastError;
+        item.updatedAt = now().toISOString();
+      }
+      if (idemKey) latestSet.add(idemKey);
+      latest.processedKeys = Array.from(latestSet);
+      writeTasksAtomic(tasksPath, latest);
+    });
     return { processedTaskId: candidate.id, outcome: "completed", recoveredStale };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const latest = readTasks(tasksPath);
-    const latestSet = new Set(latest.processedKeys ?? []);
-    const item = latest.tasks.find((t) => t.id === candidate.id);
-    let outcome: "retrying" | "dlq" = "retrying";
+    const outcome = withFileLock(tasksPath, lockTimeoutMs, staleLockMs, () => {
+      const latest = readTasks(tasksPath);
+      const latestSet = new Set(latest.processedKeys ?? []);
+      const item = latest.tasks.find((t) => t.id === candidate.id);
+      let nextOutcome: "retrying" | "dlq" = "retrying";
 
-    if (item) {
-      const attempts = item.attempts ?? candidate.attempts ?? 1;
-      delete item.processingStartedAt;
-      item.lastError = message;
-      item.updatedAt = now().toISOString();
+      if (item) {
+        const attempts = item.attempts ?? candidate.attempts ?? 1;
+        delete item.processingStartedAt;
+        item.lastError = message;
+        item.updatedAt = now().toISOString();
 
-      if (attempts >= maxAttempts) {
-        item.status = "failed";
-        delete item.nextRetryAt;
-        const dlqEntry: DlqEntry = {
-          taskId: item.id,
-          correlationId: item.correlationId ?? null,
-          error: message,
-          failedAt: item.updatedAt,
-          attempts,
-        };
-        if (item.eventId !== undefined) {
-          dlqEntry.eventId = item.eventId;
+        if (attempts >= maxAttempts) {
+          item.status = "failed";
+          delete item.nextRetryAt;
+          const dlqEntry: DlqEntry = {
+            taskId: item.id,
+            correlationId: item.correlationId ?? null,
+            error: message,
+            failedAt: item.updatedAt,
+            attempts,
+          };
+          if (item.eventId !== undefined) {
+            dlqEntry.eventId = item.eventId;
+          }
+          latest.dlq.push(dlqEntry);
+          nextOutcome = "dlq";
+        } else {
+          item.status = "pending";
+          const delayMs = baseBackoffMs * Math.pow(2, attempts - 1);
+          item.nextRetryAt = new Date(now().getTime() + delayMs).toISOString();
+          nextOutcome = "retrying";
         }
-        latest.dlq.push(dlqEntry);
-        outcome = "dlq";
-      } else {
-        item.status = "pending";
-        const delayMs = baseBackoffMs * Math.pow(2, attempts - 1);
-        item.nextRetryAt = new Date(now().getTime() + delayMs).toISOString();
-        outcome = "retrying";
       }
-    }
 
-    latest.processedKeys = Array.from(latestSet);
-    writeTasksAtomic(tasksPath, latest);
+      latest.processedKeys = Array.from(latestSet);
+      writeTasksAtomic(tasksPath, latest);
+      return nextOutcome;
+    });
     return { processedTaskId: candidate.id, outcome, recoveredStale };
   }
 }

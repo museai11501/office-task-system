@@ -150,3 +150,46 @@ test("skips duplicate idempotency key", async () => {
     cleanup();
   }
 });
+test("prevents concurrent workers from executing the same pending task twice", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "office-task-worker-race-"));
+  const filePath = path.join(dir, "tasks.json");
+  fs.writeFileSync(
+    filePath,
+    JSON.stringify(
+      {
+        tasks: [
+          {
+            id: "task-race",
+            title: "race-task",
+            status: "pending",
+            correlationId: "corr-race",
+            updatedAt: "2026-12-27T00:00:00.000Z",
+          },
+        ],
+        dlq: [],
+      },
+      null,
+      2
+    ),
+    "utf8"
+  );
+
+  try {
+    let executions = 0;
+    const slowExecutor = async () => {
+      executions += 1;
+      await new Promise((r) => setTimeout(r, 40));
+    };
+
+    const [r1, r2] = await Promise.all([
+      runOnce({ tasksPath: filePath, executor: slowExecutor }),
+      runOnce({ tasksPath: filePath, executor: slowExecutor }),
+    ]);
+
+    assert.equal(executions, 1);
+    const outcomes = [r1.outcome, r2.outcome].sort();
+    assert.deepEqual(outcomes, ["completed", "idle"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
