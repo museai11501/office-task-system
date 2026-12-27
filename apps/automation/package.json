@@ -1,0 +1,16 @@
+{
+  "name": "@office-task/automation",
+  "version": "0.0.0-draft",
+  "private": true,
+  "description": "Google Antigravity automation, scheduling, outbox relay, and audit reporting service skeleton (unpublished).",
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test:smoke": "node --test dist/tests/**/*.test.js"
+  },
+  "dependencies": {
+    "@office-task/contracts": "workspace:*"
+  }
+}

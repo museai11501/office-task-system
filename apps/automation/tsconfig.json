@@ -1,0 +1,12 @@
+﻿{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "dist",
+    "types": ["node"],
+    "paths": {
+      "@office-task/contracts": ["../../packages/contracts/dist/index.d.ts"]
+    }
+  },
+  "include": ["src/**/*", "tests/**/*"]
+}

@@ -1,0 +1,22 @@
+{
+  "name": "office-task-system",
+  "version": "0.0.0-draft",
+  "private": true,
+  "description": "Office Task Management System workspace (unpublished Phase 2 skeleton aligned to docs/office-task-system-spec.md v0.5).",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck": "npm run --workspaces --if-present typecheck",
+    "build": "npm run --workspaces --if-present build",
+    "test:smoke": "npm run --workspace=@office-task/automation test:smoke"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}
