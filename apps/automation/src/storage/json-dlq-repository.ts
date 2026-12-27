@@ -1,7 +1,11 @@
 ﻿import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import type { AuditActorRef, OutboxDlqRecord } from "@office-task/contracts";
-import type { DlqReplayRepository } from "../queue/dlq-replay.js";
+import type {
+  DlqListFilter,
+  DlqReplayAuditSnapshot,
+  DlqReplayRepository,
+} from "../queue/dlq-replay.js";
 
 export interface ReplayAuditEntry {
   actor: AuditActorRef;
@@ -13,6 +17,11 @@ export interface ReplayAuditEntry {
   beforeStatus: "DEAD";
   afterStatus: "PENDING";
   recordedAt: string;
+  dryRun?: boolean;
+  batchId?: string | null;
+  maxBatchSize?: number;
+  beforeSnapshot?: DlqReplayAuditSnapshot;
+  afterSnapshot?: DlqReplayAuditSnapshot;
 }
 
 interface DlqStoreFile {
@@ -59,6 +68,26 @@ export class JsonDlqReplayRepository implements DlqReplayRepository {
   async findDeadEvent(eventId: string): Promise<OutboxDlqRecord | null> {
     const store = await this.readStore();
     return store.deadEvents[eventId] ?? null;
+  }
+
+  async listDeadEvents(filter?: DlqListFilter): Promise<OutboxDlqRecord[]> {
+    const store = await this.readStore();
+    const fromMs = filter?.fromIso ? Date.parse(filter.fromIso) : Number.NEGATIVE_INFINITY;
+    const toMs = filter?.toIso ? Date.parse(filter.toIso) : Number.POSITIVE_INFINITY;
+
+    let items = Object.values(store.deadEvents).filter((rec) => {
+      if (filter?.ownerDept && rec.owner_dept !== filter.ownerDept) return false;
+      if (filter?.correlationId && rec.correlation_id !== filter.correlationId) return false;
+      const recObj = rec as unknown as Record<string, unknown>;
+      const tsRaw = typeof recObj.failed_at === "string" ? Date.parse(recObj.failed_at) : Number.NaN;
+      if (Number.isFinite(tsRaw) && (tsRaw < fromMs || tsRaw > toMs)) return false;
+      return true;
+    });
+
+    if (typeof filter?.limit === "number" && filter.limit >= 0) {
+      items = items.slice(0, filter.limit);
+    }
+    return items;
   }
 
   async resetToPending(eventId: string): Promise<void> {
