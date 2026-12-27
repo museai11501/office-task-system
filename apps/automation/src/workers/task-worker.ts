@@ -255,6 +255,7 @@ export async function runOnce(options: WorkerOptions = {}): Promise<{
       latest.processedKeys = Array.from(latestSet);
       writeTasksAtomic(tasksPath, latest);
     }, metrics);
+    if (metrics && recoveredStale > 0) metrics.staleProcessingRecovered += recoveredStale;
     return { processedTaskId: candidate.id, outcome: "completed", recoveredStale };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -295,9 +296,9 @@ export async function runOnce(options: WorkerOptions = {}): Promise<{
 
       latest.processedKeys = Array.from(latestSet);
       writeTasksAtomic(tasksPath, latest);
+      return nextOutcome;
     }, metrics);
     if (metrics) {
-      if (recoveredStale > 0) metrics.staleProcessingRecovered += recoveredStale;
       if (outcome === "retrying") metrics.retriesScheduled += 1;
       if (outcome === "dlq") metrics.dlqPushed += 1;
     }
