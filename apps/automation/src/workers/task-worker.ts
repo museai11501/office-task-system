@@ -1,6 +1,7 @@
-import fs from "node:fs";
+﻿import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { logStructuredEvent } from "../observability/logger.js";
 
 export type TaskStatus = "pending" | "processing" | "completed" | "failed";
 
@@ -292,4 +293,66 @@ export async function runOnce(options: WorkerOptions = {}): Promise<{
     });
     return { processedTaskId: candidate.id, outcome, recoveredStale };
   }
+}
+
+export interface WorkerObservabilityMetrics {
+  lockWaitMsTotal: number;
+  staleLockReclaims: number;
+  retriesScheduled: number;
+  dlqPushed: number;
+  staleProcessingRecovered: number;
+}
+
+export function createGracefulShutdown(options: {
+  timeoutMs?: number;
+  onDrain?: () => Promise<void> | void;
+  signals?: NodeJS.Signals[];
+}) {
+  const timeoutMs = options.timeoutMs ?? 5000;
+  const signals = options.signals ?? ["SIGTERM", "SIGINT"];
+  let draining = false;
+  let activeCount = 0;
+  let settled: Promise<void> | null = null;
+
+  const trigger = async (signal: string) => {
+    if (settled) return settled;
+    draining = true;
+    logStructuredEvent({
+      level: "info",
+      message: "worker.shutdown.initiated",
+      correlation_id: "worker-shutdown",
+      context: { signal, activeCount, timeoutMs },
+    });
+    settled = (async () => {
+      const deadline = Date.now() + timeoutMs;
+      while (activeCount > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await options.onDrain?.();
+    })();
+    return settled;
+  };
+
+  const handlers = signals.map((sig) => {
+    const fn = () => void trigger(sig);
+    process.once(sig, fn);
+    return { sig, fn };
+  });
+
+  return {
+    isDraining: () => draining,
+    trackTask: async <T>(fn: () => Promise<T>): Promise<T | null> => {
+      if (draining) return null;
+      activeCount += 1;
+      try {
+        return await fn();
+      } finally {
+        activeCount -= 1;
+      }
+    },
+    shutdown: () => trigger("MANUAL"),
+    dispose: () => {
+      for (const { sig, fn } of handlers) process.off(sig, fn);
+    },
+  };
 }

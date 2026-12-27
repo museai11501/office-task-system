@@ -1,4 +1,4 @@
-import { redactSensitiveFields } from '@office-task/contracts';
+﻿import { redactSensitiveFields } from '@office-task/contracts';
 
 export interface StructuredLogEntry {
   level: 'info' | 'warn' | 'error';
@@ -16,4 +16,15 @@ export function formatStructuredLog(entry: StructuredLogEntry): string {
     correlation_id: entry.correlation_id,
     ...(safeContext !== undefined ? { context: safeContext } : {}),
   });
+}
+
+export function logStructuredEvent(entry: StructuredLogEntry): void {
+  const line = formatStructuredLog(entry);
+  if (entry.level === 'error') {
+    console.error(line);
+  } else if (entry.level === 'warn') {
+    console.warn(line);
+  } else {
+    console.log(line);
+  }
 }
