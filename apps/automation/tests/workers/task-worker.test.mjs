@@ -1,9 +1,9 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { runOnce } from "../../dist/src/workers/task-worker.js";
+import { runOnce , createGracefulShutdown } from "../../dist/src/workers/task-worker.js";
 
 function createTempTasksFile(initial) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "office-task-worker-"));
@@ -192,4 +192,96 @@ test("prevents concurrent workers from executing the same pending task twice", a
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+test("reclaims stale lock file and records observability metrics", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "office-task-worker-lock-"));
+  const filePath = path.join(dir, "tasks.json");
+  const lockPath = path.join(dir, "tasks.json.lock");
+
+  fs.writeFileSync(
+    filePath,
+    JSON.stringify(
+      {
+        tasks: [
+          {
+            id: "task-stale-lock",
+            title: "stale-lock-task",
+            status: "pending",
+            correlationId: "corr-stale-lock",
+            updatedAt: "2026-12-27T00:00:00.000Z",
+          },
+        ],
+        dlq: [],
+      },
+      null,
+      2
+    ),
+    "utf8"
+  );
+
+  fs.writeFileSync(lockPath, "stale", "utf8");
+  const oldTime = new Date(Date.now() - 60_000);
+  fs.utimesSync(lockPath, oldTime, oldTime);
+
+  const metrics = {
+    lockWaitMsTotal: 0,
+    staleLockReclaims: 0,
+    retriesScheduled: 0,
+    dlqPushed: 0,
+    staleProcessingRecovered: 0,
+  };
+
+  try {
+    const res = await runOnce({
+      tasksPath: filePath,
+      staleLockMs: 1_000,
+      metrics,
+      executor: async () => {},
+    });
+
+    assert.equal(res.outcome, "completed");
+    assert.ok(metrics.staleLockReclaims >= 1);
+    assert.ok(metrics.lockWaitMsTotal >= 0);
+    assert.equal(fs.existsSync(lockPath), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("graceful shutdown tracks in-flight tasks and drains before callback", async () => {
+  const events = [];
+  const shutdown = createGracefulShutdown({
+    timeoutMs: 500,
+    signals: [],
+    onDrain: async () => {
+      events.push("drained");
+    },
+  });
+
+  assert.equal(shutdown.isDraining(), false);
+
+  let releaseTask;
+  const inFlight = new Promise((resolve) => {
+    releaseTask = resolve;
+  });
+
+  const tracked = shutdown.trackTask(
+    (async () => {
+      events.push("started");
+      await inFlight;
+      events.push("finished");
+    })()
+  );
+
+  const shutdownPromise = shutdown.shutdown();
+  assert.equal(shutdown.isDraining(), true);
+
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(events, ["started"]);
+
+  releaseTask();
+  await tracked;
+  await shutdownPromise;
+
+  assert.deepEqual(events, ["started", "finished", "drained"]);
 });
