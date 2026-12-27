@@ -20,4 +20,4 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @office-task/automation... build
-      - run: node --test apps/automation/tests/workers/task-worker.test.mjs
+      - run: node --test apps/automation/tests/workers/task-worker.test.mjs apps/automation/tests/smoke/smoke-gate.test.mjs
